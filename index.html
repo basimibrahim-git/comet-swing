@@ -1,0 +1,362 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>Comet Swing</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #05060d; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; touch-action: none; cursor: pointer; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+/*
+ * Comet Swing: a one-button arcade game.
+ * Hold (mouse, touch or Space) to tether the comet to the nearest planet and swing around it.
+ * Release to fling. Climb as high as possible before the void catches up.
+ */
+const cv = document.getElementById("c"), ctx = cv.getContext("2d");
+const W = 600;                       // logical world width
+let H = 800, scale = 1, offX = 0;    // logical height, pixel scale, horizontal letterbox offset
+const TAU = Math.PI * 2;
+const rand = (a, b) => a + Math.random() * (b - a);
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+const BASE_SPEED = 330, MAX_SPEED = 640, TETHER_RANGE = 330;
+
+const G = {
+  state: "menu",            // menu | play | dead
+  comet: null, planets: [], stars: [], parts: [], trail: [],
+  camY: 0, voidY: 0, startY: 0, height: 0, bonus: 0, combo: 0, comboT: 0,
+  held: false, tether: null, tetherR: 0, shake: 0, t: 0, deadT: 0, flash: 0,
+  best: 0, popups: []
+};
+try { G.best = +localStorage.getItem("cometSwingBest") || 0; } catch (e) {}
+
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  // A hidden or zero-size tab reports 0: fall back to a sane size so the math stays finite.
+  cv.width = (innerWidth || 600) * dpr; cv.height = (innerHeight || 800) * dpr;
+  scale = Math.min(cv.width / W, cv.height / 700);
+  H = cv.height / scale;
+  offX = (cv.width - W * scale) / 2;
+}
+addEventListener("resize", resize); resize();
+
+// ---------- audio (tiny synth, created on first input) ----------
+let ac = null;
+function beep(freq, dur, type, vol, slide) {
+  if (!ac) return;
+  const o = ac.createOscillator(), g = ac.createGain(), t = ac.currentTime;
+  o.type = type || "sine"; o.frequency.setValueAtTime(freq, t);
+  if (slide) o.frequency.exponentialRampToValueAtTime(slide, t + dur);
+  g.gain.setValueAtTime(vol || 0.08, t); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.connect(g).connect(ac.destination); o.start(t); o.stop(t + dur);
+}
+
+// ---------- world ----------
+function addPlanet(y, x) {
+  const prev = G.planets[G.planets.length - 1];
+  if (x === undefined) {
+    do { x = rand(90, W - 90); } while (prev && Math.abs(x - prev.x) < 130);
+  }
+  const p = { x, y, r: rand(22, 40), hue: rand(0, 360), ring: Math.random() < 0.35, spin: rand(0, TAU) };
+  G.planets.push(p);
+  if (prev && Math.random() < 0.8) {
+    // Star placed between the two planets, pushed sideways so it takes a deliberate fling to grab.
+    G.stars.push({ x: clamp((x + prev.x) / 2 + rand(-90, 90), 30, W - 30), y: (y + prev.y) / 2, got: false });
+  }
+  return p;
+}
+
+function start() {
+  G.planets = []; G.stars = []; G.parts = []; G.trail = []; G.popups = [];
+  const first = addPlanet(0, W / 2);
+  first.r = 30;
+  let y = 0;
+  for (let i = 0; i < 6; i++) { y -= rand(190, 250); addPlanet(y); }
+  G.comet = { x: W / 2 + 90, y: 0, vx: 0, vy: -BASE_SPEED };
+  G.tether = first; G.tetherR = 90; G.held = true; // begin already orbiting; first release launches
+  G.startY = 0; G.height = 0; G.bonus = 0; G.combo = 0; G.comboT = 0;
+  G.camY = -H * 0.6; G.voidY = 520; G.shake = 0; G.flash = 0;
+  G.state = "play"; G.autoHold = true;
+}
+
+function nearestPlanet() {
+  let best = null, bd = TETHER_RANGE;
+  for (const p of G.planets) {
+    const d = Math.hypot(p.x - G.comet.x, p.y - G.comet.y);
+    if (d < bd) { bd = d; best = p; }
+  }
+  return best;
+}
+
+function burst(x, y, n, hue, speed) {
+  for (let i = 0; i < n; i++) {
+    const a = rand(0, TAU), s = rand(0.2, 1) * speed;
+    G.parts.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: rand(0.4, 1), max: 1, hue });
+  }
+}
+
+function die() {
+  G.state = "dead"; G.deadT = 0; G.shake = 22; G.flash = 1;
+  burst(G.comet.x, G.comet.y, 70, 30, 420);
+  beep(220, 0.6, "sawtooth", 0.12, 40);
+  const s = score();
+  if (s > G.best) { G.best = s; try { localStorage.setItem("cometSwingBest", String(s)); } catch (e) {} }
+}
+
+const score = () => Math.floor(G.height / 10) + G.bonus;
+
+// ---------- input ----------
+function press() {
+  if (!ac) { try { ac = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} }
+  if (G.state === "menu" || (G.state === "dead" && G.deadT > 0.6)) { start(); return; }
+  if (G.state !== "play") return;
+  if (G.autoHold) return; // still on the launch planet: release happens on the matching up event
+  G.held = true;
+  const p = nearestPlanet();
+  if (p) {
+    G.tether = p;
+    G.tetherR = Math.max(Math.hypot(p.x - G.comet.x, p.y - G.comet.y), p.r + 20);
+    beep(520, 0.08, "triangle", 0.07, 700);
+  }
+}
+function release() {
+  if (G.state !== "play") return;
+  if (G.autoHold) { G.autoHold = false; }
+  if (G.tether) beep(700, 0.1, "sine", 0.06, 380);
+  G.held = false; G.tether = null;
+}
+cv.addEventListener("pointerdown", e => { e.preventDefault(); press(); });
+addEventListener("pointerup", release);
+addEventListener("pointercancel", release);
+addEventListener("keydown", e => { if (e.code === "Space" && !e.repeat) { e.preventDefault(); press(); } });
+addEventListener("keyup", e => { if (e.code === "Space") release(); });
+addEventListener("blur", release);
+
+// ---------- update ----------
+function update(dt) {
+  G.t += dt;
+  G.shake = Math.max(0, G.shake - dt * 40);
+  G.flash = Math.max(0, G.flash - dt * 2.5);
+  for (const p of G.parts) { p.x += p.vx * dt; p.y += p.vy * dt; p.vx *= 0.98; p.vy *= 0.98; p.life -= dt; }
+  G.parts = G.parts.filter(p => p.life > 0);
+  for (const p of G.popups) { p.y -= 40 * dt; p.life -= dt; }
+  G.popups = G.popups.filter(p => p.life > 0);
+
+  if (G.state === "dead") { G.deadT += dt; return; }
+  if (G.state !== "play") return;
+
+  const c = G.comet;
+  let sp = Math.hypot(c.vx, c.vy) || BASE_SPEED;
+  c.x += c.vx * dt; c.y += c.vy * dt;
+
+  if (G.tether) {
+    // Rigid tether: snap back to the orbit radius, keep only tangential velocity, and build speed.
+    const p = G.tether;
+    let dx = c.x - p.x, dy = c.y - p.y, d = Math.hypot(dx, dy) || 1;
+    dx /= d; dy /= d;
+    c.x = p.x + dx * G.tetherR; c.y = p.y + dy * G.tetherR;
+    const radial = c.vx * dx + c.vy * dy;
+    c.vx -= radial * dx; c.vy -= radial * dy;
+    sp = Math.min(MAX_SPEED, sp + 150 * dt);
+  } else {
+    sp = Math.max(BASE_SPEED, sp - 60 * dt);
+  }
+  const cur = Math.hypot(c.vx, c.vy) || 1;
+  c.vx = c.vx / cur * sp; c.vy = c.vy / cur * sp;
+
+  // Side walls bounce.
+  if (c.x < 8) { c.x = 8; c.vx = Math.abs(c.vx); beep(180, 0.05, "square", 0.04); }
+  if (c.x > W - 8) { c.x = W - 8; c.vx = -Math.abs(c.vx); beep(180, 0.05, "square", 0.04); }
+
+  // Trail and sparkle.
+  G.trail.push({ x: c.x, y: c.y }); if (G.trail.length > 28) G.trail.shift();
+  if (Math.random() < 0.5) G.parts.push({ x: c.x, y: c.y, vx: rand(-20, 20), vy: rand(-20, 20), life: 0.5, max: 0.5, hue: 190 + sp / 4 });
+
+  // Collisions with planets.
+  for (const p of G.planets) {
+    if (Math.hypot(p.x - c.x, p.y - c.y) < p.r + 6) { die(); return; }
+  }
+
+  // Stars.
+  G.comboT -= dt; if (G.comboT <= 0) G.combo = 0;
+  for (const s of G.stars) {
+    if (!s.got && Math.hypot(s.x - c.x, s.y - c.y) < 26) {
+      s.got = true; G.combo++; G.comboT = 4;
+      const pts = 25 * G.combo; G.bonus += pts;
+      burst(s.x, s.y, 18, 50, 200);
+      G.popups.push({ x: s.x, y: s.y, text: "+" + pts + (G.combo > 1 ? "  x" + G.combo : ""), life: 1 });
+      beep(660 * Math.pow(1.12, Math.min(G.combo, 10)), 0.18, "triangle", 0.09);
+    }
+  }
+
+  // Progress, camera, world generation.
+  G.height = Math.max(G.height, G.startY - c.y);
+  G.camY += ((c.y - H * 0.6) - G.camY) * Math.min(1, dt * 5);
+  let top = G.planets[G.planets.length - 1];
+  while (top.y > G.camY - 500) top = addPlanet(top.y - rand(190, 260));
+
+  // The void rises faster as the run goes on, and never falls far behind.
+  G.voidY -= (55 + Math.min(150, G.height * 0.012)) * dt;
+  G.voidY = Math.min(G.voidY, c.y + 760);
+  G.planets = G.planets.filter(p => p.y < G.voidY + 300 || p === G.tether ? p.y < G.voidY + 300 : true);
+  G.stars = G.stars.filter(s => s.y < G.voidY + 100);
+  if (c.y > G.voidY) die();
+}
+
+// ---------- draw ----------
+const bgStars = Array.from({ length: 120 }, () => ({ x: Math.random() * W, y: Math.random() * 2000, z: rand(0.15, 0.7), s: rand(0.6, 1.8) }));
+
+function draw() {
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = "#05060d"; ctx.fillRect(0, 0, cv.width, cv.height);
+  const sx = (Math.random() - 0.5) * G.shake, sy = (Math.random() - 0.5) * G.shake;
+  ctx.setTransform(scale, 0, 0, scale, offX + sx * scale, sy * scale);
+
+  // Clip to the play field.
+  ctx.save(); ctx.beginPath(); ctx.rect(0, 0, W, H); ctx.clip();
+  const grad = ctx.createLinearGradient(0, 0, 0, H);
+  grad.addColorStop(0, "#0b1030"); grad.addColorStop(1, "#070812");
+  ctx.fillStyle = grad; ctx.fillRect(0, 0, W, H);
+
+  // Parallax starfield.
+  for (const s of bgStars) {
+    const y = (((s.y - G.camY * s.z) % 2000) + 2000) % 2000 * (H / 2000) * 1.0;
+    ctx.globalAlpha = 0.3 + s.z * 0.7 * (0.7 + 0.3 * Math.sin(G.t * 2 + s.x));
+    ctx.fillStyle = "#cfe0ff"; ctx.fillRect(s.x, y, s.s, s.s);
+  }
+  ctx.globalAlpha = 1;
+
+  ctx.translate(0, -G.camY);
+
+  const cand = G.state === "play" && !G.tether ? nearestPlanet() : null;
+
+  // Planets.
+  for (const p of G.planets) {
+    if (p.y < G.camY - 80 || p.y > G.camY + H + 80) continue;
+    if (p === cand) {
+      ctx.strokeStyle = "rgba(160,220,255,0.35)"; ctx.setLineDash([6, 8]); ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.arc(p.x, p.y, Math.hypot(p.x - G.comet.x, p.y - G.comet.y), 0, TAU); ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    const g = ctx.createRadialGradient(p.x - p.r * 0.35, p.y - p.r * 0.35, p.r * 0.1, p.x, p.y, p.r);
+    g.addColorStop(0, `hsl(${p.hue},85%,72%)`); g.addColorStop(1, `hsl(${p.hue + 30},70%,28%)`);
+    ctx.shadowColor = `hsl(${p.hue},90%,60%)`; ctx.shadowBlur = 24;
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, TAU); ctx.fill();
+    ctx.shadowBlur = 0;
+    if (p.ring) {
+      ctx.strokeStyle = `hsla(${p.hue + 40},80%,80%,0.7)`; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.ellipse(p.x, p.y, p.r * 1.6, p.r * 0.45, p.spin, 0, TAU); ctx.stroke();
+    }
+  }
+
+  // Stars to collect.
+  for (const s of G.stars) {
+    if (s.got) continue;
+    const r = 9 + Math.sin(G.t * 6 + s.x) * 2;
+    ctx.fillStyle = "#ffe27a"; ctx.shadowColor = "#ffd23a"; ctx.shadowBlur = 16;
+    ctx.beginPath();
+    for (let i = 0; i < 10; i++) {
+      const a = -Math.PI / 2 + i * Math.PI / 5 + G.t, rr = i % 2 ? r * 0.45 : r;
+      ctx.lineTo(s.x + Math.cos(a) * rr, s.y + Math.sin(a) * rr);
+    }
+    ctx.closePath(); ctx.fill(); ctx.shadowBlur = 0;
+  }
+
+  // Particles.
+  for (const p of G.parts) {
+    ctx.globalAlpha = clamp(p.life / p.max, 0, 1);
+    ctx.fillStyle = `hsl(${p.hue},95%,68%)`;
+    ctx.fillRect(p.x - 1.5, p.y - 1.5, 3, 3);
+  }
+  ctx.globalAlpha = 1;
+
+  if (G.state === "play") {
+    const c = G.comet;
+    if (G.tether) {
+      ctx.strokeStyle = "rgba(190,235,255,0.85)"; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(c.x, c.y); ctx.lineTo(G.tether.x, G.tether.y); ctx.stroke();
+    }
+    for (let i = 1; i < G.trail.length; i++) {
+      const a = G.trail[i - 1], b = G.trail[i], k = i / G.trail.length;
+      ctx.strokeStyle = `rgba(130,220,255,${k * 0.8})`; ctx.lineWidth = k * 9;
+      ctx.lineCap = "round"; ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+    }
+    ctx.fillStyle = "#fff"; ctx.shadowColor = "#7fe0ff"; ctx.shadowBlur = 22;
+    ctx.beginPath(); ctx.arc(c.x, c.y, 7, 0, TAU); ctx.fill(); ctx.shadowBlur = 0;
+  }
+
+  // Score popups.
+  ctx.textAlign = "center"; ctx.font = "bold 18px system-ui, sans-serif";
+  for (const p of G.popups) { ctx.globalAlpha = clamp(p.life, 0, 1); ctx.fillStyle = "#ffe27a"; ctx.fillText(p.text, p.x, p.y); }
+  ctx.globalAlpha = 1;
+
+  // The void.
+  if (G.state !== "menu") {
+    const vy = G.voidY;
+    ctx.fillStyle = "#ff3d81"; ctx.shadowColor = "#ff3d81"; ctx.shadowBlur = 30;
+    ctx.beginPath(); ctx.moveTo(0, vy + 2000); ctx.lineTo(0, vy);
+    for (let x = 0; x <= W; x += 20) ctx.lineTo(x, vy + Math.sin(x * 0.03 + G.t * 3) * 10 + Math.sin(x * 0.011 - G.t * 2) * 8);
+    ctx.lineTo(W, vy + 2000); ctx.closePath(); ctx.fill(); ctx.shadowBlur = 0;
+    const vg = ctx.createLinearGradient(0, vy + 10, 0, vy + 260);
+    vg.addColorStop(0, "rgba(40,0,40,0.2)"); vg.addColorStop(1, "#12001a");
+    ctx.fillStyle = vg; ctx.fillRect(0, vy + 14, W, 2000);
+  }
+
+  ctx.translate(0, G.camY);
+
+  // HUD.
+  ctx.fillStyle = "#fff"; ctx.textAlign = "left";
+  if (G.state !== "menu") {
+    ctx.font = "bold 34px system-ui, sans-serif"; ctx.fillText(String(score()), 18, 44);
+    ctx.font = "13px system-ui, sans-serif"; ctx.fillStyle = "rgba(255,255,255,0.6)";
+    ctx.fillText("BEST " + G.best, 20, 64);
+    if (G.combo > 1) { ctx.fillStyle = "#ffe27a"; ctx.font = "bold 16px system-ui, sans-serif"; ctx.fillText("COMBO x" + G.combo, 20, 88); }
+    if (G.state === "play") {
+      const danger = clamp(1 - (G.voidY - G.comet.y) / 420, 0, 1);
+      if (danger > 0) { ctx.fillStyle = `rgba(255,61,129,${danger * 0.25})`; ctx.fillRect(0, 0, W, H); }
+    }
+  }
+
+  ctx.textAlign = "center";
+  if (G.state === "menu") {
+    ctx.fillStyle = "#fff"; ctx.font = "bold 58px system-ui, sans-serif";
+    ctx.shadowColor = "#7fe0ff"; ctx.shadowBlur = 30; ctx.fillText("COMET SWING", W / 2, H * 0.36); ctx.shadowBlur = 0;
+    ctx.font = "18px system-ui, sans-serif"; ctx.fillStyle = "rgba(255,255,255,0.8)";
+    ctx.fillText("Hold to grab the nearest planet and swing.", W / 2, H * 0.36 + 50);
+    ctx.fillText("Release to fling upward. Outrun the void.", W / 2, H * 0.36 + 76);
+    ctx.fillText("Longer swings build speed. Stars chain combos.", W / 2, H * 0.36 + 102);
+    ctx.globalAlpha = 0.6 + 0.4 * Math.sin(G.t * 4); ctx.font = "bold 22px system-ui, sans-serif"; ctx.fillStyle = "#7fe0ff";
+    ctx.fillText("CLICK, TAP OR PRESS SPACE", W / 2, H * 0.36 + 170); ctx.globalAlpha = 1;
+    if (G.best) { ctx.font = "15px system-ui, sans-serif"; ctx.fillStyle = "rgba(255,255,255,0.6)"; ctx.fillText("Best: " + G.best, W / 2, H * 0.36 + 204); }
+  } else if (G.state === "play" && G.autoHold) {
+    ctx.fillStyle = "rgba(255,255,255,0.85)"; ctx.font = "bold 20px system-ui, sans-serif";
+    ctx.fillText("Release to launch!", W / 2, H * 0.86);
+  } else if (G.state === "dead") {
+    ctx.fillStyle = `rgba(5,6,13,${Math.min(0.6, G.deadT)})`; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = "#fff"; ctx.font = "bold 50px system-ui, sans-serif"; ctx.fillText("LOST IN SPACE", W / 2, H * 0.38);
+    ctx.font = "bold 30px system-ui, sans-serif"; ctx.fillStyle = "#ffe27a"; ctx.fillText("Score " + score(), W / 2, H * 0.38 + 52);
+    ctx.font = "16px system-ui, sans-serif"; ctx.fillStyle = "rgba(255,255,255,0.7)";
+    ctx.fillText(score() >= G.best && score() > 0 ? "New best!" : "Best " + G.best, W / 2, H * 0.38 + 82);
+    if (G.deadT > 0.6) { ctx.globalAlpha = 0.6 + 0.4 * Math.sin(G.t * 4); ctx.fillStyle = "#7fe0ff"; ctx.font = "bold 20px system-ui, sans-serif";
+      ctx.fillText("PRESS TO RETRY", W / 2, H * 0.38 + 132); ctx.globalAlpha = 1; }
+  }
+  if (G.flash > 0) { ctx.fillStyle = `rgba(255,255,255,${G.flash * 0.6})`; ctx.fillRect(0, 0, W, H); }
+  ctx.restore();
+}
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.033, (now - last) / 1000); last = now;
+  update(dt); draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
